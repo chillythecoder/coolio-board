@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Needed so the workflow can create GitHub Releases.
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -33,12 +37,70 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --stacktrace
+      - name: Build release APK (unsigned)
+        run: gradle :app:assembleRelease --stacktrace
 
-      - name: Upload APK
+      # Signing: uses your permanent keystore if the four repository secrets exist
+      # (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD).
+      # Otherwise a temporary keystore is generated for this run only. That APK is still
+      # validly signed and installable, but every build has a different signature, so
+      # Android will refuse to update an older install (uninstall it first).
+      - name: Sign APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)"
+          echo "Using build-tools: $BT"
+
+          KS="$RUNNER_TEMP/release.jks"
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "Signing with the keystore from repository secrets."
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            KS_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            K_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          else
+            echo "::warning::No signing secrets found. Using a temporary keystore; the signature changes every build."
+            KS_PASS="coolio-temp-pass"
+            ALIAS="coolio"
+            K_PASS="$KS_PASS"
+            keytool -genkeypair -v -keystore "$KS" -storepass "$KS_PASS" -keypass "$K_PASS" \
+              -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Coolio Sound Board, O=Coolio, C=US"
+          fi
+
+          UNSIGNED="$(ls app/build/outputs/apk/release/*.apk | head -n 1)"
+          mkdir -p dist
+          "$BT/zipalign" -f -p 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          KS_PASS="$KS_PASS" K_PASS="$K_PASS" "$BT/apksigner" sign \
+            --ks "$KS" --ks-key-alias "$ALIAS" \
+            --ks-pass env:KS_PASS --key-pass env:K_PASS \
+            --out dist/Coolio-Sound-Board.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --verbose dist/Coolio-Sound-Board.apk
+          rm -f "$KS"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Coolio-Sound-Board-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: Coolio-Sound-Board-signed-apk
+          path: dist/Coolio-Sound-Board.apk
           if-no-files-found: error
+
+      # Automatic release on every push to main/master and on manual runs (not on pull requests).
+      - name: Create GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-build.${{ github.run_number }}
+          name: Coolio Sound Board build ${{ github.run_number }}
+          body: |
+            Signed APK built automatically from commit ${{ github.sha }}.
+            Download **Coolio-Sound-Board.apk** below and sideload it onto your Quest.
+          files: dist/Coolio-Sound-Board.apk
+          fail_on_unmatched_files: true
+          make_latest: true
